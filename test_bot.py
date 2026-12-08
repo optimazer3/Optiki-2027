@@ -184,7 +184,7 @@ class Tests(unittest.TestCase):
         from unittest.mock import patch
         self.setup_group()
         receipt = 'site_' + 'a'*32
-        with patch('bot.site_registration_name', return_value='Александр') as lookup:
+        with patch('bot.site_registration_details', return_value=('Александр','+7 (900) 000-00-00')) as lookup:
             self.bot.handle(update(2,'/start '+receipt))
             lookup.assert_called_once_with(receipt,2)
         row = self.bot.db.execute('SELECT name FROM conference_registrations WHERE chat=2').fetchone()
@@ -194,14 +194,14 @@ class Tests(unittest.TestCase):
         from unittest.mock import patch
         from bot import SiteRegistrationError
         self.setup_group()
-        with patch('bot.site_registration_name',side_effect=SiteRegistrationError('Ссылка недействительна')):
+        with patch('bot.site_registration_details',side_effect=SiteRegistrationError('Ссылка недействительна')):
             self.bot.handle(update(2,'/start site_'+'b'*32))
         self.assertIsNone(self.bot.db.execute('SELECT name FROM conference_registrations WHERE chat=2').fetchone())
         self.assertIn('Ссылка недействительна',self.api.calls[-1][1]['text'])
     def test_site_receipt_keeps_subscription(self):
         from unittest.mock import patch
         self.setup_group(); self.bot.handle(update(2,'/start')); self.bot.handle(update(2,'/stop'))
-        with patch('bot.site_registration_name',return_value='Ирина'):
+        with patch('bot.site_registration_details',return_value=('Ирина','')):
             self.bot.handle(update(2,'/start site_'+'a'*32))
             self.bot.handle(update(2,'/start site_'+'a'*32))
         self.assertEqual(self.bot.user(2)['active'],0)
@@ -270,5 +270,70 @@ class Tests(unittest.TestCase):
         self.assertEqual(caught.exception.topic_problem,'missing')
         self.assertIn('message thread not found',str(caught.exception))
         self.assertNotIn('123:example',str(caught.exception))
+
+
+    def test_registration_creates_topic_and_card_on_start(self):
+        from unittest.mock import patch
+        self.setup_group()
+        receipt = 'site_' + 'a'*32
+        u = update(2,'/start '+receipt)
+        u['message']['from']['username'] = 'example_user'
+        with patch('bot.site_registration_details',return_value=('Ирина','+7 (900) 000-00-00')):
+            self.bot.handle(u)
+            self.bot.handle(u)
+        topic = self.bot.user(2)['topic']
+        self.assertIsNotNone(topic)
+        self.assertEqual(sum(m=='createForumTopic' for m,k in self.api.calls),1)
+        cards=[k for m,k in self.api.calls if m=='sendMessage' and k.get('message_thread_id')==topic]
+        self.assertEqual(len(cards),1)
+        for part in ('Ирина','+7 (900) 000-00-00','@example_user','Новый участник зарегистрирован'):
+            self.assertIn(part,cards[0]['text'])
+        self.bot.handle(update(1,'Ответ',True,topic))
+        self.assertEqual(self.api.calls[-1][1]['chat_id'],2)
+    def test_public_start_does_not_create_registration_topic(self):
+        self.setup_group();self.bot.handle(update(2,'/start'))
+        self.assertIsNone(self.bot.user(2)['topic'])
+        self.assertEqual(sum(m=='createForumTopic' for m,k in self.api.calls),0)
+    def test_existing_topic_and_late_phone_update(self):
+        from unittest.mock import patch
+        self.setup_group();topic=self.join(2)
+        receipt='site_'+'a'*32
+        with patch('bot.site_registration_details',return_value=('Ирина','')):
+            self.bot.handle(update(2,'/start '+receipt))
+        with patch('bot.site_registration_details',return_value=('Ирина','+7 (900) 000-00-00')):
+            self.bot.handle(update(2,'/start '+receipt))
+        self.assertEqual(self.bot.user(2)['topic'],topic)
+        self.assertEqual(sum(m=='createForumTopic' for m,k in self.api.calls),1)
+        edits=[k for m,k in self.api.calls if m=='editMessageText']
+        self.assertEqual(len(edits),1)
+        self.assertIn('+7 (900) 000-00-00',edits[0]['text'])
+    def test_registered_missing_topic_recovers_card(self):
+        from unittest.mock import patch
+        self.setup_group()
+        with patch('bot.site_registration_details',return_value=('Ирина','')):
+            self.bot.handle(update(2,'/start site_'+'a'*32))
+        old=self.bot.user(2)['topic']
+        call=self.api.call
+        def missing(method,**kw):
+            if method=='copyMessage' and kw.get('message_thread_id')==old:
+                raise ApiError('copyMessage: HTTP 400',400,'Bad Request: message thread not found')
+            return call(method,**kw)
+        self.api.call=missing
+        self.bot.handle(update(2,'Вопрос'))
+        new=self.bot.user(2)['topic']
+        self.assertNotEqual(old,new)
+        self.assertTrue(any(m=='sendMessage' and k.get('message_thread_id')==new and 'Новый участник' in k['text'] for m,k in self.api.calls))
+    def test_registration_card_refuses_public_group(self):
+        from unittest.mock import patch
+        self.setup_group();original=self.api.call
+        def public(method,**kw):
+            if method=='getChat':return {'type':'supergroup','username':'public_group'}
+            return original(method,**kw)
+        self.api.call=public
+        with patch('bot.site_registration_details',return_value=('Ирина','+7 (900) 000-00-00')):
+            self.bot.handle(update(2,'/start site_'+'a'*32))
+        self.assertFalse(any('+7 (900) 000-00-00' in k.get('text','') for m,k in self.api.calls))
+        self.assertIsNone(self.bot.user(2)['topic'])
+        self.assertIn('Регистрация подтверждена',self.api.calls[-1][1]['text'])
 
 if __name__=='__main__':unittest.main()

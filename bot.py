@@ -138,7 +138,7 @@ SITE_REDEEM_URL = 'https://2027-optika.ru/telegram-redeem.php'
 class SiteRegistrationError(Exception):
     pass
 
-def site_registration_name(arg, chat):
+def site_registration_details(arg, chat):
     """Redeem a website receipt over HTTPS. Never log the receipt or shared key."""
     if not re.fullmatch(r'site_[A-Za-z0-9_-]{32}', arg):
         raise SiteRegistrationError('Ссылка регистрации недействительна. Вернитесь на сайт и получите новую ссылку.')
@@ -159,7 +159,10 @@ def site_registration_name(arg, chat):
         raise SiteRegistrationError('Не удалось связаться с сайтом. Повторно откройте персональную ссылку чуть позже.') from None
     if not isinstance(payload,dict) or payload.get('ok') is not True or not isinstance(payload.get('name'),str):
         raise SiteRegistrationError('Сайт не подтвердил регистрацию. Повторно откройте персональную ссылку чуть позже.')
-    return payload['name'].strip()[:120]
+    phone = payload.get('phone', '')
+    if not isinstance(phone, str) or not re.fullmatch(r'[+0-9() .-]{0,80}', phone):
+        phone = ''
+    return payload['name'].strip()[:120], phone.strip()
 
 def register_chat(db, chat, name):
     with db:
@@ -273,6 +276,8 @@ class Bot:
         CREATE TABLE IF NOT EXISTS operators (id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS conference_registrations (chat INTEGER PRIMARY KEY, name TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS conference_links (digest TEXT PRIMARY KEY, name TEXT NOT NULL, used_by INTEGER);
+        CREATE TABLE IF NOT EXISTS registration_contacts (chat INTEGER PRIMARY KEY, phone TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS registration_cards (chat INTEGER NOT NULL, topic INTEGER NOT NULL, message_id INTEGER NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(chat,topic));
         CREATE TABLE IF NOT EXISTS conference_delivery (event TEXT NOT NULL, chat INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(event,chat));
         ''')
         if self.setting('bot_id') not in (None, str(me['id'])):
@@ -330,14 +335,101 @@ class Bot:
         if person['topic'] is not None:
             return person['topic']
         group = int(self.setting('group'))
-        topic = self.api.call('createForumTopic', chat_id=group, name=f'{person["name"]} · {person["chat"]}'[:120])['message_thread_id']
+        registration = self.db.execute('SELECT name FROM conference_registrations WHERE chat=?', (person['chat'],)).fetchone()
+        if registration:
+            info = self.api.call('getChat', chat_id=group)
+            if info.get('type') != 'supergroup' or info.get('username') or info.get('active_usernames'):
+                raise ApiError('Карточка регистрации: требуется закрытая группа организаторов.')
+        name = (registration[0] if registration else '') or person['name']
+        topic = self.api.call('createForumTopic', chat_id=group, name=f'{name} · {person["chat"]}'[:120])['message_thread_id']
         with self.db:
             self.db.execute('UPDATE users SET topic=? WHERE chat=?', (topic, person['chat']))
+        if registration:
+            return topic
         try:
             self.send(group, 'Новый диалог с участником Оптики 2027.\nОбычные сообщения в этой теме отправляются участнику.\n/notify текст — отправить напоминание с учётом подписки.\n/note текст — внутренняя заметка (не отправляется).', topic)
         except ApiError as e:
             print('Не удалось отправить инструкцию в тему:', e, flush=True)
         return topic
+
+    def save_registration_contact(self, chat, sender, phone=None):
+        username = sender.get('username', '')
+        if not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', username):
+            username = ''
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO registration_contacts(chat) VALUES(?)', (chat,))
+            self.db.execute('UPDATE registration_contacts SET username=? WHERE chat=?', (username,chat))
+            if phone:
+                self.db.execute('UPDATE registration_contacts SET phone=? WHERE chat=?', (phone,chat))
+
+    def post_registration_card(self, chat, topic):
+        row = self.db.execute('''
+            SELECT r.name, COALESCE(c.phone,''), COALESCE(c.username,'')
+            FROM conference_registrations r LEFT JOIN registration_contacts c ON r.chat=c.chat
+            WHERE r.chat=?
+        ''', (chat,)).fetchone()
+        if row is None:
+            return
+        name, phone, username = row
+        text = ('✅ Новый участник зарегистрирован на конференцию «Оптика 2027»\n\n'
+                f'Имя: {name or "Не указано"}\n'
+                f'Телефон: {phone or "Не передан с сайта"}\n'
+                f'Telegram: {"@" + username if username else "Username не указан"}\n'
+                f'Telegram ID: {chat}\n\n'
+                'Участник запустил бота. Для ответа напишите сообщение в этой теме.')
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        previous = self.db.execute('SELECT message_id,digest FROM registration_cards WHERE chat=? AND topic=?',
+                                   (chat,topic)).fetchone()
+        if previous and previous['digest'] == digest:
+            return
+        group = int(self.setting('group'))
+        # Registration data must never be posted into a public group.
+        info = self.api.call('getChat', chat_id=group)
+        if info.get('type') != 'supergroup' or info.get('username') or info.get('active_usernames'):
+            raise ApiError('Карточка регистрации: требуется закрытая группа организаторов.')
+        if previous:
+            try:
+                self.api.call('editMessageText', chat_id=group, message_id=previous['message_id'], text=text)
+            except ApiError as exc:
+                reason = exc.description.lower().removeprefix('bad request: ').strip()
+                if exc.status == 400 and reason == 'message is not modified':
+                    pass
+                elif exc.status == 400 and reason in ('message to edit not found', 'message not found'):
+                    previous = None
+                else:
+                    raise
+        if not previous:
+            message = self.send(group,text,topic)
+            message_id = message['message_id']
+        else:
+            message_id = previous['message_id']
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO registration_cards(chat,topic,message_id,digest) VALUES(?,?,?,?)',
+                            (chat,topic,message_id,digest))
+
+    def prepare_registration_topic(self, chat):
+        person = self.user(chat)
+        if not person:
+            return
+        old_topic = person['topic']
+        try:
+            topic = self.ensure_topic(person)
+            try:
+                self.post_registration_card(chat,topic)
+            except ApiError as exc:
+                if old_topic is not None and exc.topic_problem == 'missing':
+                    with self.db:
+                        self.db.execute('UPDATE users SET topic=NULL WHERE chat=? AND topic=?',(chat,old_topic))
+                    topic = self.ensure_topic(self.user(chat))
+                    self.post_registration_card(chat,topic)
+                elif old_topic is not None and exc.topic_problem == 'closed':
+                    self.api.call('reopenForumTopic',chat_id=int(self.setting('group')),message_thread_id=topic)
+                    self.post_registration_card(chat,topic)
+                else:
+                    raise
+        except ApiError as exc:
+            # Do not let a temporary support-group failure block Zoom registration.
+            print('Не удалось подготовить тему регистрации:',exc,flush=True)
 
     def conference_admin(self, cid, cmd, arg):
         # Only the existing owner, in the owner's private chat.
@@ -387,7 +479,7 @@ class Bot:
                     self.db.execute('INSERT OR IGNORE INTO users(chat,name) VALUES(?,?)',(cid,name[:80]))
             if cmd == '/start' and arg.startswith('site_'):
                 try:
-                    name = site_registration_name(arg, cid)
+                    name, phone = site_registration_details(arg, cid)
                 except SiteRegistrationError as exc:
                     return self.send(cid, str(exc))
                 # Same receipt can be retried by its original Telegram account.
@@ -395,12 +487,16 @@ class Bot:
                 with self.db:
                     self.db.execute('INSERT INTO conference_registrations(chat,name) VALUES(?,?) '
                                     'ON CONFLICT(chat) DO UPDATE SET name=excluded.name', (cid,name))
+                self.save_registration_contact(cid, msg['from'], phone)
             if cmd == '/start' and arg.startswith('reg_'):
                 if not redeem_registration_link(self.db, cid, arg) and not self.db.execute(
                         'SELECT 1 FROM conference_registrations WHERE chat=?', (cid,)).fetchone():
                     return self.send(cid, 'Ссылка регистрации недействительна или уже использована. Напишите организаторам, если нужна помощь.')
             registration = self.db.execute('SELECT name FROM conference_registrations WHERE chat=?', (cid,)).fetchone()
             if registration:
+                self.save_registration_contact(cid, msg['from'])
+                if cmd == '/start':
+                    self.prepare_registration_topic(cid)
                 config = conference_config(self.db)
                 if config and datetime.now(timezone.utc) < EVENT_END:
                     result = deliver_conference(self.db, self.api, WELCOME, cid, registration[0], config)
@@ -450,6 +546,12 @@ class Bot:
         except ApiError as e:
             print(e, flush=True)
             return self.send(cid,'Не удалось подтвердить передачу сообщения организаторам. Пожалуйста, попробуйте позже.')
+        if self.db.execute('SELECT 1 FROM conference_registrations WHERE chat=?',(cid,)).fetchone():
+            self.save_registration_contact(cid,msg['from'])
+            try:
+                self.post_registration_card(cid,topic)
+            except ApiError as exc:
+                print('Не удалось обновить карточку регистрации:',exc,flush=True)
         print(f'Участник {cid}: сообщение принято API для рабочей темы.',flush=True)
         if first:
             try:
