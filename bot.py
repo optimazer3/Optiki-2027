@@ -17,9 +17,23 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parent
 
 class ApiError(Exception):
-    def __init__(self, message, status=None):
-        super().__init__(message)
+    def __init__(self, message, status=None, description=''):
         self.status = status
+        # Telegram's fixed diagnostic phrases only; no request URL, token or body in logs.
+        self.description = description if isinstance(description, str) and re.fullmatch(
+            r'[A-Za-z _.:(),!-]{1,180}', description) else ''
+        super().__init__(message + (': ' + self.description if self.description else ''))
+
+    @property
+    def topic_problem(self):
+        if self.status != 400:
+            return None
+        reason = self.description.lower().removeprefix('bad request: ').strip()
+        if reason in ('message thread not found', 'topic not found', 'topic_id_invalid', 'message_thread_id_invalid'):
+            return 'missing'
+        if reason in ('topic_closed', 'topic closed', 'message thread is closed'):
+            return 'closed'
+        return None
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -39,11 +53,20 @@ class Telegram:
                 body = json.load(response)
         except HTTPError as exc:
             hints = {401:'проверь токен', 403:'нет доступа или бот заблокирован', 409:'другой экземпляр бота или активный вебхук', 429:'лимит запросов'}
-            raise ApiError(f'{method}: HTTP {exc.code} ({hints.get(exc.code, "проверь права и настройки чата")})', status=exc.code) from None
+            try:
+                error = json.loads(exc.read(4096))
+                description = error.get('description', '') if isinstance(error, dict) else ''
+            except (OSError, ValueError):
+                description = ''
+            finally:
+                exc.close()
+            raise ApiError(f'{method}: HTTP {exc.code} ({hints.get(exc.code, "проверь права и настройки чата")})',
+                           status=exc.code, description=description) from None
         except (OSError, ValueError):
             raise ApiError(f'{method}: нет подтверждения от Telegram. Проверь интернет.') from None
         if not body.get('ok'):
-            raise ApiError(f'{method}: ошибка API {body.get("error_code", "?")}', status=body.get("error_code"))
+            raise ApiError(f'{method}: ошибка API {body.get("error_code", "?")}', status=body.get("error_code"),
+                           description=body.get('description', ''))
         return body['result']
 
 SUPPORTED = ('text','photo','document','video','audio','voice','animation','sticker','video_note')
@@ -404,7 +427,26 @@ class Bot:
             return self.send(cid, 'Служба поддержки пока недоступна. Пожалуйста, попробуйте немного позже.')
         first = p['topic'] is None
         try:
-            self.copy(msg, int(self.setting('group')), self.ensure_topic(p))
+            group = int(self.setting('group'))
+            topic = self.ensure_topic(p)
+            try:
+                self.copy(msg, group, topic)
+            except ApiError as exc:
+                # A definite rejection means the message was not delivered.
+                # Never resend on an ambiguous network failure or unrelated HTTP 400.
+                if exc.topic_problem == 'missing' and not first:
+                    print('Сохранённая тема отсутствует; создаём новую тему участника.', flush=True)
+                    with self.db:
+                        self.db.execute('UPDATE users SET topic=NULL WHERE chat=? AND topic=?', (cid, topic))
+                    topic = self.ensure_topic(self.user(cid))
+                    first = True
+                    self.copy(msg, group, topic)
+                elif exc.topic_problem == 'closed' and not first:
+                    print('Тема закрыта; открываем её для нового обращения.', flush=True)
+                    self.api.call('reopenForumTopic', chat_id=group, message_thread_id=topic)
+                    self.copy(msg, group, topic)
+                else:
+                    raise
         except ApiError as e:
             print(e, flush=True)
             return self.send(cid,'Не удалось подтвердить передачу сообщения организаторам. Пожалуйста, попробуйте позже.')

@@ -207,4 +207,68 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.bot.user(2)['active'],0)
         self.assertEqual(self.bot.db.execute('SELECT COUNT(*) FROM conference_registrations WHERE chat=2').fetchone()[0],1)
 
+
+    def test_missing_topic_recreated_and_message_delivered(self):
+        self.setup_group(); old = self.join(2); other = self.join(3)
+        call = self.api.call
+        def missing(method, **kw):
+            if method == 'copyMessage' and kw.get('message_thread_id') == old:
+                raise ApiError('copyMessage: HTTP 400',400,'Bad Request: message thread not found')
+            return call(method, **kw)
+        self.api.call = missing
+        self.bot.handle(update(2,'Новый вопрос'))
+        new = self.bot.user(2)['topic']
+        self.assertNotEqual(old,new)
+        self.assertEqual(self.bot.user(3)['topic'],other)
+        self.assertIn(('copyMessage',{'chat_id':-100123,'from_chat_id':2,'message_id':42,'message_thread_id':new}),self.api.calls)
+        self.assertIn('Спасибо!',self.api.calls[-1][1]['text'])
+        self.bot.handle(update(1,'Ответ',True,new))
+        self.assertEqual(self.api.calls[-1][1]['chat_id'],2)
+
+    def test_closed_topic_reopened_without_new_topic(self):
+        self.setup_group(); old = self.join(2)
+        call = self.api.call
+        attempts = []
+        def closed(method, **kw):
+            if method == 'copyMessage':
+                attempts.append(kw)
+                if len(attempts) == 1:
+                    raise ApiError('copyMessage: HTTP 400',400,'Bad Request: TOPIC_CLOSED')
+            return call(method, **kw)
+        self.api.call = closed
+        self.bot.handle(update(2,'Вопрос'))
+        self.assertEqual(self.bot.user(2)['topic'],old)
+        self.assertEqual(len(attempts),2)
+        self.assertIn(('reopenForumTopic',{'chat_id':-100123,'message_thread_id':old}),self.api.calls)
+
+    def test_unrelated_bad_request_does_not_replace_topic(self):
+        self.setup_group(); old = self.join(2)
+        call = self.api.call
+        attempts = []
+        def bad(method, **kw):
+            if method == 'copyMessage':
+                attempts.append(kw)
+                raise ApiError('copyMessage: HTTP 400',400,'Bad Request: message to copy not found')
+            return call(method, **kw)
+        self.api.call = bad
+        self.bot.handle(update(2,'Вопрос'))
+        self.assertEqual(self.bot.user(2)['topic'],old)
+        self.assertEqual(len(attempts),1)
+        self.assertIn('Не удалось',self.api.calls[-1][1]['text'])
+
+    def test_api_error_description_from_http(self):
+        import io
+        from urllib.error import HTTPError
+        from bot import Telegram
+        from unittest.mock import patch
+        api = Telegram('123:example')
+        error = HTTPError('https://api.telegram.org/bot123:example/copyMessage',400,'Bad Request',{},
+                          io.BytesIO(b'{"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}'))
+        with patch.object(api.opener,'open',side_effect=error):
+            with self.assertRaises(ApiError) as caught:
+                api.call('copyMessage',chat_id=1,from_chat_id=2,message_id=3)
+        self.assertEqual(caught.exception.topic_problem,'missing')
+        self.assertIn('message thread not found',str(caught.exception))
+        self.assertNotIn('123:example',str(caught.exception))
+
 if __name__=='__main__':unittest.main()
