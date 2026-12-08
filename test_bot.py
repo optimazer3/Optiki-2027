@@ -179,4 +179,32 @@ class Tests(unittest.TestCase):
             self.assertEqual(len(self.api.calls),n)
             two.db.close()
 
+
+    def test_site_receipt_confirms_form_name(self):
+        from unittest.mock import patch
+        self.setup_group()
+        receipt = 'site_' + 'a'*32
+        with patch('bot.site_registration_name', return_value='Александр') as lookup:
+            self.bot.handle(update(2,'/start '+receipt))
+            lookup.assert_called_once_with(receipt,2)
+        row = self.bot.db.execute('SELECT name FROM conference_registrations WHERE chat=2').fetchone()
+        self.assertEqual(row[0],'Александр')
+        self.assertIn('Регистрация подтверждена',self.api.calls[-1][1]['text'])
+    def test_site_receipt_rejected(self):
+        from unittest.mock import patch
+        from bot import SiteRegistrationError
+        self.setup_group()
+        with patch('bot.site_registration_name',side_effect=SiteRegistrationError('Ссылка недействительна')):
+            self.bot.handle(update(2,'/start site_'+'b'*32))
+        self.assertIsNone(self.bot.db.execute('SELECT name FROM conference_registrations WHERE chat=2').fetchone())
+        self.assertIn('Ссылка недействительна',self.api.calls[-1][1]['text'])
+    def test_site_receipt_keeps_subscription(self):
+        from unittest.mock import patch
+        self.setup_group(); self.bot.handle(update(2,'/start')); self.bot.handle(update(2,'/stop'))
+        with patch('bot.site_registration_name',return_value='Ирина'):
+            self.bot.handle(update(2,'/start site_'+'a'*32))
+            self.bot.handle(update(2,'/start site_'+'a'*32))
+        self.assertEqual(self.bot.user(2)['active'],0)
+        self.assertEqual(self.bot.db.execute('SELECT COUNT(*) FROM conference_registrations WHERE chat=2').fetchone()[0],1)
+
 if __name__=='__main__':unittest.main()

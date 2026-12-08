@@ -109,6 +109,35 @@ def conference_config(db):
     row = db.execute("SELECT value FROM settings WHERE key='conference_config'").fetchone()
     return json.loads(row[0]) if row else None
 
+
+SITE_REDEEM_URL = 'https://2027-optika.ru/telegram-redeem.php'
+
+class SiteRegistrationError(Exception):
+    pass
+
+def site_registration_name(arg, chat):
+    """Redeem a website receipt over HTTPS. Never log the receipt or shared key."""
+    if not re.fullmatch(r'site_[A-Za-z0-9_-]{32}', arg):
+        raise SiteRegistrationError('Ссылка регистрации недействительна. Вернитесь на сайт и получите новую ссылку.')
+    key = os.environ.get('SITE_REGISTRATION_KEY', '').strip()
+    if not re.fullmatch(r'[a-f0-9]{64}', key):
+        raise SiteRegistrationError('Связь с сайтом пока не настроена. Обратитесь к организаторам.')
+    req = Request(SITE_REDEEM_URL, data=json.dumps({'key':key,'code':arg[5:],'chat':str(chat)}).encode(),
+                  headers={'Content-Type':'application/json','Accept':'application/json'}, method='POST')
+    try:
+        # Verify the site's TLS certificate and never forward the secret to redirects.
+        with build_opener(NoRedirect()).open(req, timeout=8) as response:
+            payload = json.loads(response.read(4097))
+    except HTTPError as exc:
+        if exc.code in (404,409,410,422):
+            raise SiteRegistrationError('Ссылка регистрации недействительна, уже использована или срок её действия закончился. Обратитесь к организаторам.') from None
+        raise SiteRegistrationError('Не удалось связаться с сайтом. Повторно откройте персональную ссылку чуть позже.') from None
+    except (OSError,ValueError):
+        raise SiteRegistrationError('Не удалось связаться с сайтом. Повторно откройте персональную ссылку чуть позже.') from None
+    if not isinstance(payload,dict) or payload.get('ok') is not True or not isinstance(payload.get('name'),str):
+        raise SiteRegistrationError('Сайт не подтвердил регистрацию. Повторно откройте персональную ссылку чуть позже.')
+    return payload['name'].strip()[:120]
+
 def register_chat(db, chat, name):
     with db:
         return db.execute('INSERT OR IGNORE INTO conference_registrations(chat,name) VALUES(?,?)',
@@ -333,6 +362,16 @@ class Bot:
                 f = msg['from']; name = ' '.join(filter(None,[f.get('first_name'), f.get('last_name')])) or 'Участник'
                 with self.db:
                     self.db.execute('INSERT OR IGNORE INTO users(chat,name) VALUES(?,?)',(cid,name[:80]))
+            if cmd == '/start' and arg.startswith('site_'):
+                try:
+                    name = site_registration_name(arg, cid)
+                except SiteRegistrationError as exc:
+                    return self.send(cid, str(exc))
+                # Same receipt can be retried by its original Telegram account.
+                # Preserve subscriptions and prior delivery history; update the form name.
+                with self.db:
+                    self.db.execute('INSERT INTO conference_registrations(chat,name) VALUES(?,?) '
+                                    'ON CONFLICT(chat) DO UPDATE SET name=excluded.name', (cid,name))
             if cmd == '/start' and arg.startswith('reg_'):
                 if not redeem_registration_link(self.db, cid, arg) and not self.db.execute(
                         'SELECT 1 FROM conference_registrations WHERE chat=?', (cid,)).fetchone():
