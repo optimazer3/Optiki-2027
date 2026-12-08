@@ -228,7 +228,19 @@ def redeem_registration_link(db, chat, arg):
         db.execute('INSERT OR IGNORE INTO conference_registrations(chat,name) VALUES(?,?)', (chat, name))
     return True
 
+# Serialise the owner's test reset with delivery in the scheduler thread.
+CONFERENCE_DELIVERY_LOCK = threading.Lock()
+
 def deliver_conference(db, api, event, chat, name, config):
+    with CONFERENCE_DELIVERY_LOCK:
+        # A scheduler batch may have selected this chat just before /user.
+        registration = db.execute('SELECT r.name FROM conference_registrations r JOIN users u ON u.chat=r.chat WHERE r.chat=?',
+                                  (chat,)).fetchone()
+        if registration is None:
+            return 'skipped'
+        return _deliver_conference(db, api, event, chat, registration[0], config)
+
+def _deliver_conference(db, api, event, chat, name, config):
     # Commit the unique claim before calling Telegram. Ambiguous network results
     # are not retried automatically: at-most-once attempt, not guaranteed delivery.
     with db:
@@ -469,6 +481,25 @@ class Bot:
             # Do not let a temporary support-group failure block Zoom registration.
             print('Не удалось подготовить тему регистрации:',exc,flush=True)
 
+    def reset_test_user(self, cid, arg):
+        # The command is self-only, even for the owner. Never accept a target ID.
+        if str(cid) != self.setting('owner'):
+            return self.send(cid, 'Эта функция доступна только организатору.')
+        if arg:
+            return self.send(cid, 'Для сброса своей тестовой регистрации отправьте /user без параметров.')
+        # Prevent a pending scheduler delivery from restoring a deleted delivery row.
+        with CONFERENCE_DELIVERY_LOCK:
+            with self.db:
+                for table in ('conference_delivery', 'registration_cards', 'registration_contacts',
+                              'conference_registrations', 'users'):
+                    self.db.execute('DELETE FROM ' + table + ' WHERE chat=?', (cid,))
+        # Existing Telegram topics and messages are intentionally retained. Used
+        # invite tokens must stay bound to the original recipient, never released.
+        return self.send(cid, '✅ Ваша тестовая регистрация в боте сброшена. '
+                         'Откройте персональную ссылку с сайта и нажмите «Начать». '
+                         'Приветствие и новая тема будут созданы заново. '
+                         'Старую тестовую тему можно удалить вручную.')
+
     def conference_admin(self, cid, cmd, arg):
         # Only the existing owner, in the owner's private chat.
         if str(cid) != self.setting('owner'):
@@ -504,6 +535,8 @@ class Bot:
 
     def private(self, msg, cmd, arg):
         cid = msg['chat']['id']; p = self.user(cid)
+        if cmd == '/user':
+            return self.reset_test_user(cid, arg)
         if cmd in ('/conference', '/reglink', '/register', '/conference_status'):
             return self.conference_admin(cid, cmd, arg)
         if cmd == '/id':

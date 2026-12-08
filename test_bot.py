@@ -405,4 +405,55 @@ class Tests(unittest.TestCase):
         self.assertEqual(opener.open.call_count,1)
         sleep.assert_not_called()
 
+
+    def test_owner_user_reset_is_self_only_and_restarts_site_registration(self):
+        from unittest.mock import patch
+        self.conference_setup()
+        receipt='site_'+'a'*32
+        owner_start=update(1,'/start '+receipt)
+        other_start=update(2,'/start site_'+'b'*32)
+        with patch('bot.site_registration_details',return_value=('Ирина','+79000000000')):
+            self.bot.handle(owner_start)
+            self.bot.handle(other_start)
+        old=self.bot.user(1)['topic']; other=self.bot.user(2)['topic']
+        self.tick(msk(8,12))
+        self.bot.handle(update(1,'/stop'))
+        self.bot.handle(update(1,'/user'))
+        for table in ('users','conference_registrations','registration_contacts','registration_cards','conference_delivery'):
+            self.assertEqual(self.bot.db.execute('SELECT COUNT(*) FROM '+table+' WHERE chat=1').fetchone()[0],0)
+            self.assertGreater(self.bot.db.execute('SELECT COUNT(*) FROM '+table+' WHERE chat=2').fetchone()[0],0)
+        self.assertEqual(self.bot.setting('owner'),'1')
+        self.assertEqual(self.bot.setting('group'),'-100123')
+        self.assertIsNotNone(self.bot.setting('conference_config'))
+        self.assertIsNotNone(self.bot.db.execute('SELECT id FROM operators WHERE id=1').fetchone())
+        self.assertEqual(self.bot.user(2)['topic'],other)
+        self.tick(msk(8,12))
+        self.assertIsNone(self.bot.user(1))
+        with patch('bot.site_registration_details',return_value=('Ирина','+79000000000')):
+            self.bot.handle(owner_start)
+        self.assertNotEqual(self.bot.user(1)['topic'],old)
+        self.assertEqual(self.bot.user(1)['active'],1)
+        self.tick(msk(8,12))
+        self.assertIn((WELCOME,1,'sent'),self.deliveries())
+
+    def test_user_reset_forbids_other_users_and_target_arguments(self):
+        self.conference_setup();self.confirm(1,'Owner');self.confirm(2,'Other')
+        self.bot.handle(update(2,'/user'))
+        self.assertIsNotNone(self.bot.user(2))
+        self.assertIn('только организатору',self.api.calls[-1][1]['text'])
+        self.bot.handle(update(1,'/user 2'))
+        self.assertIsNotNone(self.bot.user(1))
+        self.assertIsNotNone(self.bot.user(2))
+        self.bot.handle(update(1,'/user',True))
+        self.assertIsNotNone(self.bot.user(1))
+
+    def test_user_reset_skips_stale_scheduler_batch(self):
+        self.conference_setup();self.confirm(1,'Owner')
+        self.bot.handle(update(1,'/user'))
+        n=len(self.api.calls)
+        self.assertEqual(deliver_conference(self.bot.db,self.api,WELCOME,1,'Owner',self.config),'skipped')
+        self.assertEqual(len(self.api.calls),n)
+        self.assertEqual(self.deliveries(),[])
+
+
 if __name__=='__main__':unittest.main()
