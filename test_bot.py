@@ -336,4 +336,73 @@ class Tests(unittest.TestCase):
         self.assertIsNone(self.bot.user(2)['topic'])
         self.assertIn('Регистрация подтверждена',self.api.calls[-1][1]['text'])
 
+
+    def test_site_lookup_retries_transient_error_with_same_receipt(self):
+        import io, json
+        from urllib.error import HTTPError
+        from unittest.mock import patch, MagicMock
+        from bot import site_registration_details
+        opener = MagicMock()
+        success = MagicMock()
+        success.__enter__.return_value.read.return_value = json.dumps({'ok':True,'name':'Ирина','phone':'+79000000000'}).encode()
+        opener.open.side_effect = [HTTPError('https://example.invalid',503,'Service unavailable',{},io.BytesIO(b'')), success]
+        with patch.dict('os.environ',{'SITE_REGISTRATION_KEY':'a'*64}), patch('bot.build_opener',return_value=opener), patch('bot.time.sleep') as sleep:
+            self.assertEqual(site_registration_details('site_'+'b'*32,2),('Ирина','+79000000000'))
+        self.assertEqual(opener.open.call_count,2)
+        requests = [c.args[0] for c in opener.open.call_args_list]
+        self.assertEqual(requests[0].data,requests[1].data)
+        sleep.assert_called_once_with(1)
+
+    def test_site_lookup_retries_timeout_and_bad_json(self):
+        import json
+        from unittest.mock import patch, MagicMock
+        from bot import site_registration_details
+        opener = MagicMock()
+        bad = MagicMock()
+        bad.__enter__.return_value.read.return_value = b'<html>temporary error</html>'
+        success = MagicMock()
+        success.__enter__.return_value.read.return_value = json.dumps({'ok':True,'name':'Ирина'}).encode()
+        opener.open.side_effect = [TimeoutError(),bad,success]
+        with patch.dict('os.environ',{'SITE_REGISTRATION_KEY':'a'*64}), patch('bot.build_opener',return_value=opener), patch('bot.time.sleep') as sleep:
+            self.assertEqual(site_registration_details('site_'+'b'*32,2),('Ирина',''))
+        self.assertEqual(opener.open.call_count,3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],[1,2])
+
+    def test_site_lookup_does_not_retry_rejected_receipt(self):
+        import io
+        from urllib.error import HTTPError
+        from unittest.mock import patch, MagicMock
+        from bot import site_registration_details, SiteRegistrationError
+        opener = MagicMock()
+        opener.open.side_effect = HTTPError('https://example.invalid',409,'Conflict',{},io.BytesIO(b''))
+        with patch.dict('os.environ',{'SITE_REGISTRATION_KEY':'a'*64}), patch('bot.build_opener',return_value=opener), patch('bot.time.sleep') as sleep:
+            with self.assertRaises(SiteRegistrationError):
+                site_registration_details('site_'+'b'*32,2)
+        self.assertEqual(opener.open.call_count,1)
+        sleep.assert_not_called()
+
+    def test_site_lookup_has_bounded_attempts(self):
+        from unittest.mock import patch, MagicMock
+        from bot import site_registration_details, SiteRegistrationError
+        opener = MagicMock()
+        opener.open.side_effect = TimeoutError()
+        with patch.dict('os.environ',{'SITE_REGISTRATION_KEY':'a'*64}), patch('bot.build_opener',return_value=opener), patch('bot.time.sleep') as sleep:
+            with self.assertRaises(SiteRegistrationError):
+                site_registration_details('site_'+'b'*32,2)
+        self.assertEqual(opener.open.call_count,3)
+        self.assertEqual(sleep.call_count,2)
+
+    def test_site_lookup_respects_long_retry_after(self):
+        import io
+        from urllib.error import HTTPError
+        from unittest.mock import patch, MagicMock
+        from bot import site_registration_details, SiteRegistrationError
+        opener = MagicMock()
+        opener.open.side_effect = HTTPError('https://example.invalid',429,'Too many requests',{'Retry-After':'60'},io.BytesIO(b''))
+        with patch.dict('os.environ',{'SITE_REGISTRATION_KEY':'a'*64}), patch('bot.build_opener',return_value=opener), patch('bot.time.sleep') as sleep:
+            with self.assertRaises(SiteRegistrationError):
+                site_registration_details('site_'+'b'*32,2)
+        self.assertEqual(opener.open.call_count,1)
+        sleep.assert_not_called()
+
 if __name__=='__main__':unittest.main()

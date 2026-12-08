@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
+from http.client import HTTPException
 
 ROOT = Path(__file__).resolve().parent
 
@@ -145,24 +146,61 @@ def site_registration_details(arg, chat):
     key = os.environ.get('SITE_REGISTRATION_KEY', '').strip()
     if not re.fullmatch(r'[a-f0-9]{64}', key):
         raise SiteRegistrationError('Связь с сайтом пока не настроена. Обратитесь к организаторам.')
-    req = Request(SITE_REDEEM_URL, data=json.dumps({'key':key,'code':arg[5:],'chat':str(chat)}).encode(),
-                  headers={'Content-Type':'application/json','Accept':'application/json'}, method='POST')
-    try:
-        # Verify the site's TLS certificate and never forward the secret to redirects.
-        with build_opener(NoRedirect()).open(req, timeout=8) as response:
-            payload = json.loads(response.read(4097))
-    except HTTPError as exc:
-        if exc.code in (404,409,410,422):
-            raise SiteRegistrationError('Ссылка регистрации недействительна, уже использована или срок её действия закончился. Обратитесь к организаторам.') from None
-        raise SiteRegistrationError('Не удалось связаться с сайтом. Повторно откройте персональную ссылку чуть позже.') from None
-    except (OSError,ValueError):
-        raise SiteRegistrationError('Не удалось связаться с сайтом. Повторно откройте персональную ссылку чуть позже.') from None
-    if not isinstance(payload,dict) or payload.get('ok') is not True or not isinstance(payload.get('name'),str):
-        raise SiteRegistrationError('Сайт не подтвердил регистрацию. Повторно откройте персональную ссылку чуть позже.')
-    phone = payload.get('phone', '')
-    if not isinstance(phone, str) or not re.fullmatch(r'[+0-9() .-]{0,80}', phone):
-        phone = ''
-    return payload['name'].strip()[:120], phone.strip()
+    # Redeeming the same receipt for the same Telegram account is idempotent.
+    # A timeout can occur after the site has already committed the redemption.
+    data = json.dumps({'key':key,'code':arg[5:],'chat':str(chat)}).encode()
+    opener = build_opener(NoRedirect())
+    for attempt in range(1, 4):
+        delay = attempt
+        reason = 'unknown'
+        try:
+            req = Request(SITE_REDEEM_URL, data=data,
+                          headers={'Content-Type':'application/json','Accept':'application/json'}, method='POST')
+            with opener.open(req, timeout=8) as response:
+                raw = response.read(4097)
+                if len(raw) > 4096:
+                    raise ValueError('oversized response')
+                payload = json.loads(raw)
+            if isinstance(payload,dict) and payload.get('ok') is True and isinstance(payload.get('name'),str):
+                phone = payload.get('phone', '')
+                if not isinstance(phone, str) or not re.fullmatch(r'[+0-9() .-]{0,80}', phone):
+                    phone = ''
+                if attempt > 1:
+                    print(f'Связь с сайтом восстановлена с попытки {attempt}.', flush=True)
+                return payload['name'].strip()[:120], phone.strip()
+            reason = 'unexpected response'
+        except HTTPError as exc:
+            status = exc.code
+            retry_after = exc.headers.get('Retry-After', '') if exc.headers else ''
+            exc.close()
+            reason = f'HTTP {status}'
+            if status in (404,409,410,422):
+                print(f'Проверка регистрации: {reason}; повтор не требуется.', flush=True)
+                raise SiteRegistrationError('Ссылка регистрации недействительна, уже использована или срок её действия закончился. Обратитесь к организаторам.') from None
+            if status not in (408,425,429,500,502,503,504):
+                print(f'Проверка регистрации: {reason}; повтор отключён.', flush=True)
+                raise SiteRegistrationError('Не удалось связаться с сайтом. Обратитесь к организаторам, если ошибка повторяется.') from None
+            if retry_after:
+                # Do not ignore a server's requested waiting period. Keep synchronous retries bounded.
+                from email.utils import parsedate_to_datetime
+                try:
+                    wait = int(retry_after)
+                except ValueError:
+                    try:
+                        wait = (parsedate_to_datetime(retry_after) - datetime.now(timezone.utc)).total_seconds()
+                    except (ValueError,TypeError,OverflowError):
+                        wait = 60
+                if wait > 3:
+                    print(f'Проверка регистрации: {reason}; сервер запросил более длительную паузу.', flush=True)
+                    raise SiteRegistrationError('Сайт временно занят. Повторно откройте персональную ссылку чуть позже.') from None
+                delay = max(delay, wait)
+        except (OSError,ValueError,HTTPException) as exc:
+            # Log only the exception class, never raw response, credentials, URL or participant data.
+            reason = type(exc).__name__
+        print(f'Проверка регистрации: попытка {attempt}/3, {reason}.', flush=True)
+        if attempt < 3:
+            time.sleep(delay)
+    raise SiteRegistrationError('Не удалось связаться с сайтом. Повторно откройте персональную ссылку чуть позже.')
 
 def register_chat(db, chat, name):
     with db:
