@@ -406,54 +406,99 @@ class Tests(unittest.TestCase):
         sleep.assert_not_called()
 
 
-    def test_owner_user_reset_is_self_only_and_restarts_site_registration(self):
+    def menu_click(self, action, value, sender=1, private=True, nonce=None):
+        state=self.bot.user_menu
+        self.bot.handle({'callback_query':{'id':'callback-test','from':{'id':sender},
+            'message':{'chat':{'id':sender if private else -100123,'type':'private' if private else 'supergroup'},
+                       'message_id':state['message_id']},
+            'data':f'usr:{nonce or state["nonce"]}:{action}:{value}'}})
+
+    def test_user_menu_list_and_confirm_selected_delete(self):
         from unittest.mock import patch
         self.conference_setup()
-        receipt='site_'+'a'*32
-        owner_start=update(1,'/start '+receipt)
-        other_start=update(2,'/start site_'+'b'*32)
         with patch('bot.site_registration_details',return_value=('Ирина','+79000000000')):
-            self.bot.handle(owner_start)
-            self.bot.handle(other_start)
-        old=self.bot.user(1)['topic']; other=self.bot.user(2)['topic']
+            self.bot.handle(update(1,'/start site_'+'a'*32))
+            self.bot.handle(update(2,'/start site_'+'b'*32))
+        old=self.bot.user(2)['topic']; other=self.bot.user(1)['topic']
         self.tick(msk(8,12))
-        self.bot.handle(update(1,'/stop'))
         self.bot.handle(update(1,'/user'))
+        self.assertIn('Регистрации в боте: 2',self.api.calls[-1][1]['text'])
+        self.assertIn('+79000000000',self.api.calls[-1][1]['text'])
+        self.menu_click('s',2)
+        self.assertIsNotNone(self.bot.user(2))
+        self.assertIn('Удалить выбранную регистрацию',self.api.calls[-1][1]['text'])
+        self.menu_click('d',2)
         for table in ('users','conference_registrations','registration_contacts','registration_cards','conference_delivery'):
-            self.assertEqual(self.bot.db.execute('SELECT COUNT(*) FROM '+table+' WHERE chat=1').fetchone()[0],0)
-            self.assertGreater(self.bot.db.execute('SELECT COUNT(*) FROM '+table+' WHERE chat=2').fetchone()[0],0)
+            self.assertEqual(self.bot.db.execute('SELECT COUNT(*) FROM '+table+' WHERE chat=2').fetchone()[0],0)
+            self.assertGreater(self.bot.db.execute('SELECT COUNT(*) FROM '+table+' WHERE chat=1').fetchone()[0],0)
         self.assertEqual(self.bot.setting('owner'),'1')
         self.assertEqual(self.bot.setting('group'),'-100123')
         self.assertIsNotNone(self.bot.setting('conference_config'))
         self.assertIsNotNone(self.bot.db.execute('SELECT id FROM operators WHERE id=1').fetchone())
-        self.assertEqual(self.bot.user(2)['topic'],other)
-        self.tick(msk(8,12))
-        self.assertIsNone(self.bot.user(1))
+        self.assertEqual(self.bot.user(1)['topic'],other)
+        self.assertIn('удалена',self.api.calls[-1][1]['text'])
         with patch('bot.site_registration_details',return_value=('Ирина','+79000000000')):
-            self.bot.handle(owner_start)
-        self.assertNotEqual(self.bot.user(1)['topic'],old)
-        self.assertEqual(self.bot.user(1)['active'],1)
+            self.bot.handle(update(2,'/start site_'+'b'*32))
+        self.assertNotEqual(self.bot.user(2)['topic'],old)
+        self.assertEqual(self.bot.user(2)['active'],1)
         self.tick(msk(8,12))
-        self.assertIn((WELCOME,1,'sent'),self.deliveries())
+        self.assertIn((WELCOME,2,'sent'),self.deliveries())
 
-    def test_user_reset_forbids_other_users_and_target_arguments(self):
+    def test_user_menu_authorization_confirmation_cancel_and_stale_buttons(self):
         self.conference_setup();self.confirm(1,'Owner');self.confirm(2,'Other')
         self.bot.handle(update(2,'/user'))
-        self.assertIsNotNone(self.bot.user(2))
         self.assertIn('только организатору',self.api.calls[-1][1]['text'])
         self.bot.handle(update(1,'/user 2'))
+        self.assertIsNone(self.bot.user_menu)
+        self.bot.handle(update(1,'/user',True))
+        self.assertIsNone(self.bot.user_menu)
+        self.bot.handle(update(1,'/user'))
+        self.menu_click('d',2)
+        self.assertIsNotNone(self.bot.user(2))
+        self.menu_click('s',2,sender=2)
+        self.assertIsNone(self.bot.user_menu['target'])
+        self.menu_click('s',2,private=False)
+        self.assertIsNone(self.bot.user_menu['target'])
+        self.menu_click('s',2)
+        nonce=self.bot.user_menu['nonce']
+        self.menu_click('p',0)
+        self.menu_click('d',2,nonce=nonce)
+        self.assertIsNotNone(self.bot.user(2))
+        self.menu_click('s',2)
+        self.menu_click('d',1)
         self.assertIsNotNone(self.bot.user(1))
         self.assertIsNotNone(self.bot.user(2))
-        self.bot.handle(update(1,'/user',True))
-        self.assertIsNotNone(self.bot.user(1))
 
-    def test_user_reset_skips_stale_scheduler_batch(self):
+    def test_user_menu_self_reset_skips_stale_scheduler_batch(self):
         self.conference_setup();self.confirm(1,'Owner')
-        self.bot.handle(update(1,'/user'))
+        self.bot.handle(update(1,'/user'));self.menu_click('s',1);self.menu_click('d',1)
         n=len(self.api.calls)
         self.assertEqual(deliver_conference(self.bot.db,self.api,WELCOME,1,'Owner',self.config),'skipped')
         self.assertEqual(len(self.api.calls),n)
         self.assertEqual(self.deliveries(),[])
 
+    def test_user_menu_pagination_and_empty(self):
+        self.setup_group()
+        self.bot.handle(update(1,'/user'))
+        self.assertIn('пока нет',self.api.calls[-1][1]['text'])
+        for uid in range(2,12):
+            self.confirm(uid,'Участник '+str(uid))
+        self.bot.handle(update(1,'/user'))
+        self.assertEqual(len(self.bot.user_menu['ids']),8)
+        self.menu_click('p',1)
+        self.assertEqual(self.bot.user_menu['ids'],{10,11})
+        self.assertIn('Страница 2 из 2',self.api.calls[-1][1]['text'])
+        self.menu_click('s',11);self.menu_click('d',11)
+        self.assertIsNone(self.bot.user(11))
+        self.assertIsNotNone(self.bot.user(10))
+
+    def test_user_menu_refuses_changed_registration(self):
+        self.setup_group();self.confirm(2,'Before')
+        self.bot.handle(update(1,'/user'));self.menu_click('s',2)
+        with self.bot.db:
+            self.bot.db.execute("UPDATE conference_registrations SET name='After' WHERE chat=2")
+        self.menu_click('d',2)
+        self.assertIsNotNone(self.bot.user(2))
+        self.assertIn('изменилась',self.api.calls[-1][1]['text'])
 
 if __name__=='__main__':unittest.main()

@@ -318,6 +318,7 @@ class Bot:
     def __init__(self, api, me, path):
         self.api = api
         self.me = me
+        self.user_menu = None
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
@@ -481,24 +482,149 @@ class Bot:
             # Do not let a temporary support-group failure block Zoom registration.
             print('Не удалось подготовить тему регистрации:',exc,flush=True)
 
+    def registration_rows(self, offset=0, limit=8):
+        return self.db.execute('''
+            SELECT r.chat, r.name, COALESCE(c.phone,'') AS phone,
+                   COALESCE(c.username,'') AS username, u.topic
+            FROM conference_registrations r
+            LEFT JOIN registration_contacts c ON c.chat=r.chat
+            LEFT JOIN users u ON u.chat=r.chat
+            ORDER BY r.chat LIMIT ? OFFSET ?
+        ''', (limit,offset)).fetchall()
+
+    def registration_row(self, chat):
+        return self.db.execute('''
+            SELECT r.chat, r.name, COALESCE(c.phone,'') AS phone,
+                   COALESCE(c.username,'') AS username, u.topic
+            FROM conference_registrations r
+            LEFT JOIN registration_contacts c ON c.chat=r.chat
+            LEFT JOIN users u ON u.chat=r.chat WHERE r.chat=?
+        ''', (chat,)).fetchone()
+
+    @staticmethod
+    def registration_description(row):
+        name = ' '.join(row['name'].split()) or 'Имя не указано'
+        phone = row['phone'] or 'Телефон не передан'
+        username = '@' + row['username'] if row['username'] else 'Username не указан'
+        return f'{name}\nТелефон: {phone}\nTelegram: {username}\nID: {row["chat"]}'
+
+    def render_user_menu(self, cid, page=0, message_id=None, target=None, notice=''):
+        # Rotate the nonce at every screen. Only the current private owner menu is actionable.
+        nonce = secrets.token_hex(8)
+        state = {'nonce':nonce,'expires':time.monotonic()+600,'page':page,'target':None,'ids':set()}
+        def button(label, action, value):
+            return {'text':label,'callback_data':f'usr:{nonce}:{action}:{value}'}
+        buttons = []
+        if target is not None:
+            row = self.registration_row(target)
+            if row is not None:
+                state['target'] = target
+                state['snapshot'] = tuple(row)
+                text = ('Удалить выбранную регистрацию из базы бота?\n\n' +
+                        self.registration_description(row) +
+                        '\n\nУчастник перестанет получать напоминания, пока снова не подтвердит регистрацию. '
+                        'Старая тема, сообщения и запись на сайте останутся.')
+                buttons = [[button('🗑 Да, удалить','d',target),button('Отмена','p',page)]]
+            else:
+                notice = 'Регистрация уже отсутствует.'
+        if state['target'] is None:
+            count = self.db.execute('SELECT COUNT(*) FROM conference_registrations').fetchone()[0]
+            pages = max(1,(count+7)//8)
+            page = max(0,min(page,pages-1))
+            state['page'] = page
+            rows = self.registration_rows(page*8)
+            lines = [f'Регистрации в боте: {count}\nСтраница {page+1} из {pages}']
+            if notice:
+                lines.insert(0,notice)
+            for i,row in enumerate(rows, page*8+1):
+                chat = row['chat']
+                state['ids'].add(chat)
+                lines.append(f'{i}. '+self.registration_description(row))
+                name = ' '.join(row['name'].split()) or str(chat)
+                buttons.append([button(f'{i}. {name[:45]}','s',chat)])
+            if not rows:
+                lines.append('Подтверждённых регистраций пока нет.')
+            nav = []
+            if page > 0:
+                nav.append(button('◀ Назад','p',page-1))
+            if page+1 < pages:
+                nav.append(button('Далее ▶','p',page+1))
+            if nav:
+                buttons.append(nav)
+            buttons.append([button('Закрыть','x',0)])
+            text = '\n\n'.join(lines)
+        markup = {'inline_keyboard':buttons}
+        if message_id is None:
+            message = self.api.call('sendMessage',chat_id=cid,text=text,reply_markup=markup)
+            message_id = message['message_id']
+        else:
+            self.api.call('editMessageText',chat_id=cid,message_id=message_id,text=text,reply_markup=markup)
+        state['message_id'] = message_id
+        self.user_menu = state
+
     def reset_test_user(self, cid, arg):
-        # The command is self-only, even for the owner. Never accept a target ID.
         if str(cid) != self.setting('owner'):
             return self.send(cid, 'Эта функция доступна только организатору.')
         if arg:
-            return self.send(cid, 'Для сброса своей тестовой регистрации отправьте /user без параметров.')
-        # Prevent a pending scheduler delivery from restoring a deleted delivery row.
+            return self.send(cid, 'Отправьте /user без параметров и выберите регистрацию из списка.')
+        self.user_menu = None
+        return self.render_user_menu(cid)
+
+    def user_menu_callback(self, query):
+        sender = query.get('from') or {}
+        msg = query.get('message') or {}
+        chat = msg.get('chat') or {}
+        cid = sender.get('id')
+        def answer(text=''):
+            params = {'callback_query_id':query['id']}
+            if text:
+                params['text'] = text
+                params['show_alert'] = True
+            return self.api.call('answerCallbackQuery',**params)
+        if (str(cid) != self.setting('owner') or chat.get('id') != cid
+                or chat.get('type') != 'private'):
+            return answer('Нет доступа.')
+        data = query.get('data') or ''
+        match = re.fullmatch(r'usr:([a-f0-9]{16}):([psdx]):(\d{1,18})',data)
+        state = self.user_menu
+        if (not match or not state or state['expires'] < time.monotonic()
+                or match[1] != state['nonce'] or msg.get('message_id') != state['message_id']):
+            return answer('Меню устарело. Отправьте /user заново.')
+        action, value = match[2], int(match[3])
+        mid, page = state['message_id'], state['page']
+        if action == 's':
+            if state['target'] is not None or value not in state['ids']:
+                return answer('Выберите регистрацию из списка.')
+            answer()
+            return self.render_user_menu(cid,page,mid,target=value)
+        if action == 'p':
+            allowed = {page} if state['target'] is not None else {page-1,page+1}
+            if value not in allowed or value < 0:
+                return answer('Страница недоступна.')
+            answer()
+            return self.render_user_menu(cid,value,mid)
+        if action == 'x' and state['target'] is None:
+            answer()
+            self.user_menu = None
+            return self.api.call('editMessageText',chat_id=cid,message_id=mid,text='Список регистраций закрыт.',
+                                 reply_markup={'inline_keyboard':[]})
+        if action != 'd' or state['target'] != value:
+            return answer('Сначала выберите регистрацию и подтвердите удаление.')
+        answer()
+        self.user_menu = None
+        # The confirmation is single-use. Serialize with in-flight scheduled deliveries.
         with CONFERENCE_DELIVERY_LOCK:
             with self.db:
-                for table in ('conference_delivery', 'registration_cards', 'registration_contacts',
-                              'conference_registrations', 'users'):
-                    self.db.execute('DELETE FROM ' + table + ' WHERE chat=?', (cid,))
-        # Existing Telegram topics and messages are intentionally retained. Used
-        # invite tokens must stay bound to the original recipient, never released.
-        return self.send(cid, '✅ Ваша тестовая регистрация в боте сброшена. '
-                         'Откройте персональную ссылку с сайта и нажмите «Начать». '
-                         'Приветствие и новая тема будут созданы заново. '
-                         'Старую тестовую тему можно удалить вручную.')
+                current = self.registration_row(value)
+                if current is None or tuple(current) != state['snapshot']:
+                    notice = 'Регистрация изменилась или уже удалена. Проверьте список.'
+                else:
+                    for table in ('conference_delivery','registration_cards','registration_contacts',
+                                  'conference_registrations','users'):
+                        self.db.execute('DELETE FROM '+table+' WHERE chat=?',(value,))
+                    notice = '✅ Выбранная регистрация удалена из базы бота.'
+        # Site records, used invite bindings, Telegram history and operator access stay intact.
+        return self.render_user_menu(cid,page,mid,notice=notice)
 
     def conference_admin(self, cid, cmd, arg):
         # Only the existing owner, in the owner's private chat.
@@ -682,6 +808,9 @@ class Bot:
         print(f'Оператор: ответ для {p["chat"]} принят API.',flush=True)
 
     def handle(self, update):
+        query = update.get('callback_query')
+        if query and isinstance(query.get('data'),str) and query['data'].startswith('usr:'):
+            return self.user_menu_callback(query)
         m = update.get('message')
         if not m or not m.get('from') or m['from'].get('is_bot') or m.get('sender_chat'):
             return
@@ -698,7 +827,7 @@ class Bot:
         offset = None
         while True:
             try:
-                params = {'timeout':25,'allowed_updates':['message']}
+                params = {'timeout':25,'allowed_updates':['message','callback_query']}
                 if offset is not None: params['offset'] = offset
                 for update in self.api.call('getUpdates',**params):
                     try: self.handle(update)
