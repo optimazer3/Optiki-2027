@@ -1,5 +1,9 @@
 """Optiki 2027 Telegram support bot; standard library only."""
 import getpass
+import hashlib
+import threading
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
 import json
 import os
 import re
@@ -13,7 +17,9 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parent
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -33,14 +39,175 @@ class Telegram:
                 body = json.load(response)
         except HTTPError as exc:
             hints = {401:'проверь токен', 403:'нет доступа или бот заблокирован', 409:'другой экземпляр бота или активный вебхук', 429:'лимит запросов'}
-            raise ApiError(f'{method}: HTTP {exc.code} ({hints.get(exc.code, "проверь права и настройки чата")})') from None
+            raise ApiError(f'{method}: HTTP {exc.code} ({hints.get(exc.code, "проверь права и настройки чата")})', status=exc.code) from None
         except (OSError, ValueError):
             raise ApiError(f'{method}: нет подтверждения от Telegram. Проверь интернет.') from None
         if not body.get('ok'):
-            raise ApiError(f'{method}: ошибка API {body.get("error_code", "?")}')
+            raise ApiError(f'{method}: ошибка API {body.get("error_code", "?")}', status=body.get("error_code"))
         return body['result']
 
 SUPPORTED = ('text','photo','document','video','audio','voice','animation','sticker','video_note')
+
+
+# All Zoom access details are configured privately by the owner; never in Git.
+# Moscow civil time in December 2026 is UTC+03:00.
+def msk(day, hour, minute=0):
+    return datetime.fromisoformat(f'2026-12-{day:02d}T{hour:02d}:{minute:02d}:00+03:00')
+
+EVENT_END = msk(18, 11, 30)
+SCHEDULE = (
+    ('day1-eve', msk(16, 10), msk(17, 0)),
+    ('day1-15', msk(17, 9, 45), msk(17, 10)),
+    ('day2-eve', msk(17, 12), msk(18, 0)),
+    ('day2-15', msk(18, 9, 45), msk(18, 10)),
+)
+WELCOME = 'welcome'
+
+def configure_conference(url, meeting_id, access_code):
+    parsed = urlsplit(url)
+    host = parsed.hostname or ''
+    if (parsed.scheme != 'https' or not (host == 'zoom.us' or host.endswith('.zoom.us'))
+            or parsed.username or parsed.password or parsed.path.rstrip('/') != '/j/' + meeting_id
+            or not re.fullmatch(r'\d{9,11}', meeting_id)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', access_code)):
+        raise ValueError('Укажите ссылку https://…zoom.us/j/…, идентификатор без пробелов и код доступа.')
+    return {'url': url, 'meeting_id': meeting_id, 'access_code': access_code}
+
+def conference_text(event, name, config):
+    greeting = (name.strip() + ', здравствуйте!') if name and name.strip() else 'Здравствуйте!'
+    link = config['url']
+    mid = config['meeting_id']
+    if len(mid) == 11:
+        mid = f'{mid[:3]} {mid[3:7]} {mid[7:]}'
+    bodies = {
+        WELCOME: ('Вы зарегистрировались на онлайн-конференцию «Оптика 2027».\n\n'
+                  '📅 17 и 18 декабря\n⏰ 10:00–11:30 по Москве\n\n'
+                  'Ссылка для входа в Zoom на оба дня:\n' + link + '\n\n'
+                  'Если Zoom попросит данные для входа:\n'
+                  'Идентификатор: ' + mid + '\nКод доступа: ' + config['access_code'] + '\n\n'
+                  'Будем рады видеть вас на конференции! До встречи 😊'),
+        'day1-eve': ('Напоминаем: уже завтра начинается онлайн-конференция «Оптика 2027».\n\n'
+                     '📅 17 декабря, 10:00–11:30 по Москве\n\n'
+                     'В первый день подведём итоги 2026 года: поговорим о количестве клиентов, продажах и расходах. '
+                     'На примерах оптических сетей разберём, каких результатов коллегам удалось достичь и за счёт чего.\n\n'
+                     'Ссылка для входа:\n' + link + '\n\nДо встречи!'),
+        'day1-15': ('Через 15 минут начинаем первый день конференции «Оптика 2027».\n\n'
+                    'Сегодня подводим итоги года: обсудим клиентский поток, продажи и прибыль оптических сетей.\n\n'
+                    'Подключайтесь к Zoom:\n' + link + '\n\nНачало в 10:00 по Москве. До встречи!'),
+        'day2-eve': ('Завтра продолжим конференцию «Оптика 2027».\n\n'
+                     '📅 18 декабря, 10:00–11:30 по Москве\n\n'
+                     'Во второй день поговорим о том, что можно сделать в своей сети в 2027 году: как привлекать клиентов, '
+                     'увеличивать продажи и больше зарабатывать. Собственники и руководители оптик поделятся своим опытом.\n\n'
+                     'Ссылка для входа:\n' + link + '\n\nДаже если вы пропустили первый день, присоединяйтесь ко второму!'),
+        'day2-15': ('Через 15 минут начинаем второй день конференции «Оптика 2027».\n\n'
+                    'Сегодня обсуждаем решения для роста оптической сети в 2027 году и опыт коллег.\n\n'
+                    'Подключайтесь к Zoom:\n' + link + '\n\nНачало в 10:00 по Москве. До встречи!'),
+    }
+    return greeting + ' ' + bodies[event]
+
+def conference_config(db):
+    row = db.execute("SELECT value FROM settings WHERE key='conference_config'").fetchone()
+    return json.loads(row[0]) if row else None
+
+def register_chat(db, chat, name):
+    with db:
+        return db.execute('INSERT OR IGNORE INTO conference_registrations(chat,name) VALUES(?,?)',
+                          (chat, name.strip()[:120])).rowcount == 1
+
+def create_registration_link(db, name):
+    token = secrets.token_urlsafe(24)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with db:
+        db.execute('INSERT INTO conference_links(digest,name) VALUES(?,?)', (digest, name.strip()[:120]))
+    return 'reg_' + token
+
+def redeem_registration_link(db, chat, arg):
+    if not re.fullmatch(r'reg_[A-Za-z0-9_-]{32}', arg):
+        return False
+    digest = hashlib.sha256(arg[4:].encode()).hexdigest()
+    with db:
+        # Acquire a write lock before reading the invitation. A code can be used once.
+        result = db.execute('UPDATE conference_links SET used_by=? WHERE digest=? AND used_by IS NULL',
+                            (chat, digest))
+        if result.rowcount != 1:
+            return False
+        name = db.execute('SELECT name FROM conference_links WHERE digest=?', (digest,)).fetchone()[0]
+        db.execute('INSERT OR IGNORE INTO conference_registrations(chat,name) VALUES(?,?)', (chat, name))
+    return True
+
+def deliver_conference(db, api, event, chat, name, config):
+    # Commit the unique claim before calling Telegram. Ambiguous network results
+    # are not retried automatically: at-most-once attempt, not guaranteed delivery.
+    with db:
+        claim = db.execute("INSERT OR IGNORE INTO conference_delivery(event,chat,status) VALUES(?,?,'claimed')",
+                           (event, chat))
+    if claim.rowcount != 1:
+        return 'existing'
+    try:
+        # A participant may opt out while a batch is being processed.
+        if event != WELCOME:
+            active = db.execute('SELECT active FROM users WHERE chat=?', (chat,)).fetchone()
+            if not active or not active[0]:
+                with db:
+                    db.execute('DELETE FROM conference_delivery WHERE event=? AND chat=?', (event, chat))
+                return 'skipped'
+        api.call('sendMessage', chat_id=chat, text=conference_text(event, name, config))
+    except ApiError as exc:
+        if exc.status == 429:
+            # Telegram explicitly rejected the request. Safe to retry later.
+            with db:
+                db.execute('DELETE FROM conference_delivery WHERE event=? AND chat=?', (event, chat))
+            return 'rate_limited'
+        status = 'failed' if exc.status in (400, 401, 403, 404) else 'uncertain'
+        print(f'Рассылка {event}: {status}; {exc}', flush=True)
+    else:
+        status = 'sent'
+    with db:
+        db.execute('UPDATE conference_delivery SET status=? WHERE event=? AND chat=?', (status, event, chat))
+    return status
+
+def conference_tick(db, api, now=None, limit=25, clock=None, pause=time.sleep):
+    # Tests can supply a fixed clock; production checks the window again per recipient.
+    clock = clock or (lambda: now if now is not None else datetime.now(timezone.utc))
+    now = clock()
+    config = conference_config(db)
+    if not config or now >= EVENT_END:
+        return 0
+    due = [(key, end) for key, start, end in SCHEDULE if start <= now < end]
+    due.append((WELCOME, EVENT_END))
+    count = 0
+    for event, end in due:
+        if count >= limit:
+            break
+        rows = db.execute('''
+            SELECT r.chat,r.name FROM conference_registrations r
+            JOIN users u ON u.chat=r.chat
+            LEFT JOIN conference_delivery d ON d.event=? AND d.chat=r.chat
+            WHERE d.chat IS NULL AND (?='welcome' OR u.active=1)
+            ORDER BY r.chat LIMIT ?
+        ''', (event, event, limit-count)).fetchall()
+        for row in rows:
+            if clock() >= end:
+                break
+            result = deliver_conference(db, api, event, row[0], row[1], config)
+            if result == 'rate_limited':
+                return -1
+            if result != 'existing':
+                count += 1
+                pause(0.06)
+    return count
+
+def conference_worker(path, api):
+    # Independent connection: polling and operator replies remain responsive.
+    with sqlite3.connect(path, timeout=15) as db:
+        while True:
+            try:
+                result = conference_tick(db, api)
+                time.sleep(10 if result == -1 else 2 if result else 5)
+            except Exception as exc:
+                print('Ошибка планировщика:', type(exc).__name__, flush=True)
+                time.sleep(10)
+
 
 class Bot:
     def __init__(self, api, me, path):
@@ -52,6 +219,9 @@ class Bot:
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS users (chat INTEGER PRIMARY KEY, name TEXT NOT NULL, topic INTEGER UNIQUE, active INTEGER DEFAULT 1);
         CREATE TABLE IF NOT EXISTS operators (id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS conference_registrations (chat INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS conference_links (digest TEXT PRIMARY KEY, name TEXT NOT NULL, used_by INTEGER);
+        CREATE TABLE IF NOT EXISTS conference_delivery (event TEXT NOT NULL, chat INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(event,chat));
         ''')
         if self.setting('bot_id') not in (None, str(me['id'])):
             raise ValueError('База принадлежит другому боту. Распакуй проект в отдельную папку.')
@@ -117,8 +287,43 @@ class Bot:
             print('Не удалось отправить инструкцию в тему:', e, flush=True)
         return topic
 
+    def conference_admin(self, cid, cmd, arg):
+        # Only the existing owner, in the owner's private chat.
+        if str(cid) != self.setting('owner'):
+            return self.send(cid, 'Эта функция доступна только организатору.')
+        if cmd == '/conference':
+            try:
+                config = configure_conference(*arg.split())
+            except (TypeError, ValueError):
+                return self.send(cid, 'Формат: /conference ссылка_Zoom идентификатор_без_пробелов код_доступа')
+            self.set('conference_config', json.dumps(config, ensure_ascii=False))
+            return self.send(cid, 'Данные Zoom сохранены. Автоматические напоминания включены для подтверждённых участников.')
+        if cmd == '/reglink':
+            if datetime.now(timezone.utc) >= EVENT_END:
+                return self.send(cid, 'Конференция уже завершилась.')
+            code = create_registration_link(self.db, arg)
+            return self.send(cid, 'Персональная одноразовая ссылка участника:\n' + self.public_link + '?start=' + code)
+        if cmd == '/register':
+            parts = arg.split(maxsplit=1)
+            if not parts or not re.fullmatch(r'\d{1,16}', parts[0]) or not self.user(int(parts[0])):
+                return self.send(cid, 'Укажите Telegram ID участника, который уже открыл бота, и имя из формы (если известно).')
+            chat = int(parts[0])
+            name = parts[1] if len(parts) == 2 else ''
+            register_chat(self.db, chat, name)
+            return self.send(cid, 'Участник подтверждён. Приветствие и напоминания отправляются автоматически при наличии данных Zoom.')
+        if cmd == '/conference_status':
+            registered = self.db.execute('SELECT COUNT(*) FROM conference_registrations').fetchone()[0]
+            eligible = self.db.execute('SELECT COUNT(*) FROM conference_registrations r JOIN users u ON r.chat=u.chat WHERE u.active=1').fetchone()[0]
+            rows = self.db.execute('SELECT event,status,COUNT(*) FROM conference_delivery GROUP BY event,status ORDER BY event,status').fetchall()
+            lines = [f'{r[0]} — {r[1]}: {r[2]}' for r in rows]
+            return self.send(cid, 'Zoom: ' + ('настроен' if conference_config(self.db) else 'не настроен') +
+                             f'\nПодтверждённых регистраций: {registered}\nПолучателей напоминаний: {eligible}\n' +
+                             ('\n'.join(lines) or 'Рассылок ещё не было.'))
+
     def private(self, msg, cmd, arg):
         cid = msg['chat']['id']; p = self.user(cid)
+        if cmd in ('/conference', '/reglink', '/register', '/conference_status'):
+            return self.conference_admin(cid, cmd, arg)
         if cmd == '/id':
             return self.send(cid, f'Ваш Telegram ID: {msg["from"]["id"]}')
         if cmd in ('/start', '/help'):
@@ -128,7 +333,23 @@ class Bot:
                 f = msg['from']; name = ' '.join(filter(None,[f.get('first_name'), f.get('last_name')])) or 'Участник'
                 with self.db:
                     self.db.execute('INSERT OR IGNORE INTO users(chat,name) VALUES(?,?)',(cid,name[:80]))
-            return self.send(cid, 'Здравствуйте! 👋\n\nДобро пожаловать в чат поддержки конференции «Оптики 2027».\n\nЗдесь вы можете задать любые вопросы об участии, регистрации и организации конференции. Просто напишите сообщение — команда организаторов ответит вам в этом чате.\n\nНапоминание о предстоящей конференции также придёт в этот чат.')
+            if cmd == '/start' and arg.startswith('reg_'):
+                if not redeem_registration_link(self.db, cid, arg) and not self.db.execute(
+                        'SELECT 1 FROM conference_registrations WHERE chat=?', (cid,)).fetchone():
+                    return self.send(cid, 'Ссылка регистрации недействительна или уже использована. Напишите организаторам, если нужна помощь.')
+            registration = self.db.execute('SELECT name FROM conference_registrations WHERE chat=?', (cid,)).fetchone()
+            if registration:
+                config = conference_config(self.db)
+                if config and datetime.now(timezone.utc) < EVENT_END:
+                    result = deliver_conference(self.db, self.api, WELCOME, cid, registration[0], config)
+                    if result == 'sent':
+                        return
+                    if result == 'rate_limited':
+                        return self.send(cid, 'Регистрация подтверждена. Сообщение с деталями придёт чуть позже.')
+                elif not config:
+                    return self.send(cid, 'Регистрация подтверждена. Ссылка для входа и напоминания придут в этот чат после настройки организаторами.')
+                return self.send(cid, 'Здравствуйте! 👋\n\nВы в чате поддержки конференции «Оптики 2027». Здесь можно задать вопросы организаторам.')
+            return self.send(cid, 'Здравствуйте! 👋\n\nДобро пожаловать в чат поддержки конференции «Оптики 2027».\n\n📅 17 и 18 декабря\n⏰ 10:00–11:30 по Москве\n\nЗдесь вы можете задать любые вопросы об участии, регистрации и организации конференции. Просто напишите сообщение — команда организаторов ответит вам в этом чате.\n\nПосле подтверждения регистрации ссылка Zoom и напоминания о конференции придут сюда.')
         if not p:
             return self.send(cid, 'Здравствуйте! Нажмите кнопку «Начать», чтобы открыть чат поддержки конференции «Оптики 2027».')
         if cmd in ('/stop','/resume'):
@@ -264,7 +485,8 @@ def main():
             raise ValueError('У бота активен вебхук. Отключите его перед запуском polling; настройки не изменены.')
         # Distinct database per bot; no credential stored.
         data = ROOT / 'local-data'; data.mkdir(exist_ok=True)
-        bot = Bot(api,me,data / f'bot-{me["id"]}.sqlite3')
+        db_path = data / f'bot-{me["id"]}.sqlite3'
+        bot = Bot(api,me,db_path)
         print(f'Подключено: @{me["username"]}')
         if not bot.setting('group'):
             print('В общей теме закрытой группы отправь команду: /setup '+bot.pin)
@@ -278,6 +500,7 @@ def main():
         print('Публичная ссылка для участников: '+bot.public_link, flush=True)
         configure_profile(api)
         print('Бот готов к работе.',flush=True)
+        threading.Thread(target=conference_worker, args=(db_path, Telegram(token)), daemon=True, name='conference-scheduler').start()
         bot.poll()
     except KeyboardInterrupt:
         print('\nБот остановлен.')

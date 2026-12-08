@@ -1,5 +1,7 @@
 import unittest
-from bot import Bot, ApiError, configure_profile
+from bot import (Bot, ApiError, configure_profile, configure_conference, conference_text,
+                 conference_tick, create_registration_link, redeem_registration_link,
+                 register_chat, deliver_conference, msk, WELCOME, SCHEDULE)
 
 class Fake:
     def __init__(self): self.calls=[]; self.topic=100; self.fail_copy=False
@@ -37,14 +39,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(sum(m=='createForumTopic' for m,k in self.api.calls),1)
     def test_legacy_link_and_private_notice(self):
         self.setup_group(); self.bot.handle(update(4,'/start old-link'));self.assertIsNotNone(self.bot.user(4))
-        self.assertIn('Напоминание о предстоящей конференции также придёт в этот чат.',self.api.calls[-1][1]['text'])
+        self.assertIn('После подтверждения регистрации ссылка Zoom и напоминания о конференции придут сюда.',self.api.calls[-1][1]['text'])
     def test_clean_welcome_and_unknown_command(self):
         self.setup_group();self.bot.handle(update(2,'/start'))
         text=self.api.calls[-1][1]['text']
         for removed in ('/', 'Можно прикрепить', 'закрытую группу', 'конфиденциальные данные', 'ОптиКонф'):
             self.assertNotIn(removed,text)
         self.assertIn('Оптики 2027',text)
-        self.assertIn('Напоминание о предстоящей конференции',text)
+        self.assertIn('напоминания о конференции',text)
         self.bot.handle(update(2,'/unknown'))
         self.assertNotIn('/', self.api.calls[-1][1]['text'])
     def test_profile_and_command_menu(self):
@@ -82,5 +84,99 @@ class Tests(unittest.TestCase):
         self.bot.handle(update(2,'/stop'));n=len(self.api.calls);self.bot.handle(update(1,'/notify Конференция начинается в 10:00',True,a));self.assertEqual(len(self.api.calls),n+1);self.assertEqual(self.api.calls[-1][1]['chat_id'],-100123)
     def test_failure(self):
         self.setup_group();a=self.join(2);self.api.fail_copy=True;self.bot.handle(update(1,'answer',True,a));self.assertIn('Не удалось',self.api.calls[-1][1]['text'])
+
+
+    def conference_setup(self):
+        import json
+        self.setup_group()
+        self.config = configure_conference('https://example.zoom.us/j/12345678901?pwd=example',
+                                            '12345678901', 'example')
+        self.bot.set('conference_config', json.dumps(self.config))
+    def confirm(self, uid, name=''):
+        self.bot.handle(update(uid,'/start'))
+        register_chat(self.bot.db,uid,name)
+    def tick(self, now):
+        return conference_tick(self.bot.db,self.api,now,pause=lambda x:None)
+    def deliveries(self):
+        return [(r[0],r[1],r[2]) for r in self.bot.db.execute('SELECT event,chat,status FROM conference_delivery ORDER BY event,chat')]
+    def test_registration_messages_and_fallback(self):
+        self.conference_setup()
+        text = conference_text(WELCOME,'Ирина',self.config)
+        self.assertTrue(text.startswith('Ирина, здравствуйте!'))
+        self.assertIn('Идентификатор: 123 4567 8901',text)
+        self.assertIn('Код доступа: example',text)
+        self.assertTrue(conference_text(WELCOME,'',self.config).startswith('Здравствуйте!'))
+        self.assertIn('17 и 18 декабря',text)
+    def test_only_confirmed_receive_zoom(self):
+        self.conference_setup()
+        self.bot.handle(update(2,'/start'))
+        self.assertNotIn(self.config['url'],self.api.calls[-1][1]['text'])
+        self.confirm(3,'Ирина')
+        self.tick(msk(8,12))
+        self.assertEqual(self.deliveries(),[(WELCOME,3,'sent')])
+        self.assertIn('Ирина, здравствуйте!',self.api.calls[-1][1]['text'])
+    def test_owner_only_and_one_time_invites(self):
+        self.conference_setup()
+        self.bot.handle(update(2,'/reglink Ирина'))
+        self.assertIn('только организатору',self.api.calls[-1][1]['text'])
+        code=create_registration_link(self.bot.db,'Ирина')
+        self.assertNotIn('Ирина',code)
+        self.assertTrue(redeem_registration_link(self.bot.db,2,code))
+        self.assertFalse(redeem_registration_link(self.bot.db,3,code))
+        self.assertEqual(self.bot.db.execute('SELECT name FROM conference_registrations WHERE chat=2').fetchone()[0],'Ирина')
+    def test_schedule_windows_and_no_duplicates(self):
+        self.conference_setup();self.confirm(2,'Ирина')
+        self.tick(msk(8,12))
+        for key,start,end in SCHEDULE:
+            self.tick(start); self.tick(start)
+        self.assertEqual(len(self.deliveries()),5)
+        self.assertTrue(all(r[2]=='sent' for r in self.deliveries()))
+    def test_opt_out_and_expired_windows(self):
+        self.conference_setup();self.confirm(2);self.confirm(3)
+        self.bot.handle(update(3,'/stop'))
+        self.tick(msk(17,10))
+        self.assertEqual(self.deliveries(),[(WELCOME,2,'sent'),(WELCOME,3,'sent')])
+        self.tick(msk(17,12))
+        self.assertIn(('day2-eve',2,'sent'),self.deliveries())
+        self.assertNotIn(('day2-eve',3,'sent'),self.deliveries())
+    def test_ambiguous_delivery_is_not_retried(self):
+        self.conference_setup();self.confirm(2)
+        original=self.api.call
+        def fail(method,**kw):
+            if method=='sendMessage':raise ApiError('network uncertainty')
+            return original(method,**kw)
+        self.api.call=fail
+        self.tick(msk(8,12));self.api.call=original;self.tick(msk(8,12))
+        self.assertEqual(self.deliveries(),[(WELCOME,2,'uncertain')])
+    def test_rate_limit_can_retry(self):
+        self.conference_setup();self.confirm(2)
+        original=self.api.call
+        def fail(method,**kw):
+            if method=='sendMessage':raise ApiError('rate limit',429)
+            return original(method,**kw)
+        self.api.call=fail
+        self.assertEqual(self.tick(msk(8,12)),-1)
+        self.assertEqual(self.deliveries(),[])
+        self.api.call=original;self.tick(msk(8,12))
+        self.assertEqual(self.deliveries(),[(WELCOME,2,'sent')])
+    def test_no_config_no_broadcast(self):
+        self.setup_group();self.confirm(2)
+        self.assertEqual(self.tick(msk(16,10)),0)
+        self.assertEqual(self.deliveries(),[])
+    def test_persistent_claim_across_restart(self):
+        import tempfile,json
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'data.sqlite3'
+            one=Bot(self.api,{'id':9,'username':'test_bot'},path)
+            one.set('group',-100123);one.set('conference_config',json.dumps(configure_conference('https://example.zoom.us/j/12345678901','12345678901','example')))
+            one.handle(update(2,'/start'));register_chat(one.db,2,'')
+            conference_tick(one.db,self.api,msk(16,10),pause=lambda x:None)
+            one.db.close()
+            two=Bot(self.api,{'id':9,'username':'test_bot'},path)
+            n=len(self.api.calls)
+            conference_tick(two.db,self.api,msk(16,10),pause=lambda x:None)
+            self.assertEqual(len(self.api.calls),n)
+            two.db.close()
 
 if __name__=='__main__':unittest.main()
